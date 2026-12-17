@@ -1,0 +1,151 @@
+# =============================================================================
+#  Multi-Model LLM Router & Token Cost Optimizer — local-first data platform
+# -----------------------------------------------------------------------------
+#  docker compose up -d --build                     # infra + orchestrator + dashboard
+#  docker compose --profile setup run --rm setup    # one-time: load 1M + 1M rows
+# =============================================================================
+
+x-app-env: &app-env
+  # --- MinIO (S3-compatible object store, Source 1) ---
+  S3_ENDPOINT: http://minio:9000
+  S3_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+  S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+  S3_BUCKET: ${S3_BUCKET:-wildchat-raw}
+  S3_PREFIX: ${S3_PREFIX:-wildchat/}
+  # --- Source PostgreSQL (synthetic router telemetry, Source 2) ---
+  SOURCE_PG_HOST: source-db
+  SOURCE_PG_PORT: "5432"
+  SOURCE_PG_DB: ${SOURCE_PG_DB:-router_source}
+  SOURCE_PG_USER: ${SOURCE_PG_USER:-router}
+  SOURCE_PG_PASSWORD: ${SOURCE_PG_PASSWORD:-router}
+  # --- Warehouse PostgreSQL (bronze / silver / gold) ---
+  WAREHOUSE_PG_HOST: warehouse-db
+  WAREHOUSE_PG_PORT: "5432"
+  WAREHOUSE_PG_DB: ${WAREHOUSE_PG_DB:-warehouse}
+  WAREHOUSE_PG_USER: ${WAREHOUSE_PG_USER:-dwh}
+  WAREHOUSE_PG_PASSWORD: ${WAREHOUSE_PG_PASSWORD:-dwh}
+  # --- Pipeline behaviour ---
+  POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-60}
+  DUPLICATE_ALERT_PCT: ${DUPLICATE_ALERT_PCT:-5}
+  LATENCY_DRIFT_ALERT_PCT: ${LATENCY_DRIFT_ALERT_PCT:-20}
+  SOURCE_RETRY_ATTEMPTS: ${SOURCE_RETRY_ATTEMPTS:-3}
+  DASHBOARD_REFRESH_SECONDS: ${DASHBOARD_REFRESH_SECONDS:-10}
+  PYTHONUNBUFFERED: "1"
+
+services:
+  # ---------------------------------------------------------------- MinIO ----
+  minio:
+    # MinIO Inc. deleted minio/minio from Docker Hub (Sep 2026) -> community fork, same API & env vars
+    image: ${MINIO_IMAGE:-pgsty/minio:RELEASE.2026-03-25T00-00-00Z}
+    container_name: llm-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
+    volumes:
+      - minio-data:/data
+
+  # ------------------------------------------------- Source PostgreSQL --------
+  source-db:
+    image: postgres:16-alpine
+    container_name: llm-source-db
+    environment:
+      POSTGRES_DB: ${SOURCE_PG_DB:-router_source}
+      POSTGRES_USER: ${SOURCE_PG_USER:-router}
+      POSTGRES_PASSWORD: ${SOURCE_PG_PASSWORD:-router}
+    ports:
+      - "5433:5432"
+    volumes:
+      - source-pg-data:/var/lib/postgresql/data
+      - ./sql/source:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ---------------------------------------------- Warehouse PostgreSQL --------
+  warehouse-db:
+    image: postgres:16-alpine
+    container_name: llm-warehouse-db
+    command: >
+      postgres -c shared_buffers=512MB -c work_mem=64MB
+               -c maintenance_work_mem=256MB -c max_wal_size=2GB
+    shm_size: 512mb
+    environment:
+      POSTGRES_DB: ${WAREHOUSE_PG_DB:-warehouse}
+      POSTGRES_USER: ${WAREHOUSE_PG_USER:-dwh}
+      POSTGRES_PASSWORD: ${WAREHOUSE_PG_PASSWORD:-dwh}
+    ports:
+      - "5434:5432"
+    volumes:
+      - warehouse-pg-data:/var/lib/postgresql/data
+      - ./sql/warehouse:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ---------------------------------------- One-time data setup (profile) -----
+  setup:
+    build: .
+    image: llm-router-app:latest
+    profiles: ["setup"]
+    environment:
+      <<: *app-env
+      HF_TOKEN: ${HF_TOKEN:-}
+      WILDCHAT_TARGET_ROWS: ${WILDCHAT_TARGET_ROWS:-1000000}
+      TELEMETRY_ROWS: ${TELEMETRY_ROWS:-1050000}
+      HF_HOME: /hf-cache
+    volumes:
+      - hf-cache:/hf-cache
+    depends_on:
+      minio:
+        condition: service_started
+      source-db:
+        condition: service_healthy
+    command: >
+      sh -c "python scripts/load_wildchat_to_minio.py $${SETUP_ARGS:-} &&
+             python scripts/generate_telemetry.py"
+
+  # -------------------------------------------------------- Orchestrator ------
+  orchestrator:
+    build: .
+    image: llm-router-app:latest
+    container_name: llm-orchestrator
+    restart: unless-stopped
+    environment: *app-env
+    depends_on:
+      minio:
+        condition: service_started
+      warehouse-db:
+        condition: service_healthy
+      # NOTE: deliberately NOT depending on source-db being healthy — the
+      # pipeline must keep running (degraded) when the source is offline.
+    command: ["python", "orchestrator.py"]
+
+  # ----------------------------------------------------------- Dashboard ------
+  dashboard:
+    build: .
+    image: llm-router-app:latest
+    container_name: llm-dashboard
+    restart: unless-stopped
+    environment: *app-env
+    ports:
+      - "8501:8501"
+    depends_on:
+      warehouse-db:
+        condition: service_healthy
+    command: >
+      streamlit run app.py --server.port 8501 --server.address 0.0.0.0
+      --server.headless true --browser.gatherUsageStats false
+
+volumes:
+  minio-data:
+  source-pg-data:
+  warehouse-pg-data:
+  hf-cache:
