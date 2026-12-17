@@ -106,6 +106,8 @@ llm-router-optimizer/
 ├── README.md
 ├── orchestrator.py             # ⏱ 60-second polling loop (or --once)
 ├── app.py                      # 📊 Streamlit dashboard (2 tabs)
+├── demo.sh                     # 🎬 one-word demo commands (reset, spike, drift, powercut …)
+├── PROMPTS.md                  # 🤖 AI tool usage + prompts (course requirement)
 ├── sql/
 │   ├── source/01_source_schema.sql        # source_telemetry
 │   └── warehouse/01_medallion_schema.sql  # bronze / silver / gold / meta
@@ -157,18 +159,26 @@ Useful endpoints:
 docker compose logs -f orchestrator     # watch the pipeline think
 ```
 
+> 💡 **Port already in use?** If another project's containers hold ports 5433 / 5434 / 8501, stop them first (for example `docker stop source-db warehouse-db dashboard`) and run `docker compose up -d` again.
+
 > 💡 **No internet / just testing?** `docker compose --profile setup run --rm -e SETUP_ARGS=--mock setup` uses **synthetic WildChat-shaped data** instead of the real dataset. It is for CI / offline testing only and is labelled as mock everywhere.
 
 ---
 
 ## 🎬 Live demo script
 
-Run these while the dashboard is open. Every demo is **one command**.
+Every demo is **one short command** via `demo.sh` (run `chmod +x demo.sh` once). Keep the dashboard open, and optionally a second terminal with `docker compose logs -f orchestrator`.
+
+### 0) 🔄 Start from a calm dashboard
+
+```bash
+./demo.sh reset        # regenerate telemetry (WildChat kept), wait ~1-2 min
+```
 
 ### 1) 💥 Spike → dashboard updates on its own
 
 ```bash
-docker compose exec orchestrator python scripts/demo_inject_spike.py
+./demo.sh spike
 ```
 
 Within **one poll cycle** you should see:
@@ -186,10 +196,10 @@ docker compose exec orchestrator python scripts/demo_inject_spike.py --dup-rate 
 ### 2) 🧬 Schema drift → no crash
 
 ```bash
-docker compose exec orchestrator python scripts/demo_schema_drift.py --corrupt
+./demo.sh drift
 ```
 
-Uploads a Parquet file with **2 extra columns**, a CSV with **1 extra + 1 missing column + messy headers**, and a **corrupt** file. Expected result: both drift files are LOADED (extras preserved in `bronze.wildchat_raw._extra_columns` as JSONB), the corrupt file is marked FAILED, and the run continues. Check **Pipeline Observability → Schema drift & file log**, or:
+Uploads a Parquet file with **2 extra columns**, a CSV with **1 extra + 1 missing column + messy headers**, and a **corrupt** file. Verified result: both drift files are LOADED (2,000 rows each, extras preserved in `bronze.wildchat_raw._extra_columns` as JSONB), the corrupt file is marked FAILED with its error, and the run continues. Check **Pipeline Observability → Schema drift & file log**, or:
 
 ```sql
 SELECT object_key, status, extra_columns, missing_columns FROM meta.file_manifest ORDER BY loaded_at DESC;
@@ -199,24 +209,63 @@ SELECT _source_file, _extra_columns FROM bronze.wildchat_raw WHERE _extra_column
 ### 3) 🔌 Source PostgreSQL goes offline → graceful degradation
 
 ```bash
-docker compose stop source-db          # pull the plug
-docker compose logs -f orchestrator    # 3 retries (2 s, 4 s, 8 s) → run DEGRADED
+./demo.sh outage       # 3 retries (2 s, 4 s, 8 s) → run DEGRADED
 ```
 
 The dashboard shows an orange **DEGRADED** banner plus "Source PostgreSQL is offline". **Both Gold charts keep showing the last good data.**
 
 ```bash
-docker compose start source-db         # recover: next run is SUCCESS again
-docker compose exec orchestrator python scripts/demo_inject_spike.py   # proves ingest resumed
+./demo.sh recover      # next run is SUCCESS / NO_NEW_DATA again
 ```
 
-### 4) 🔍 Peek inside the warehouse
+### 4) ⚡ Power cut → nothing is lost
+
+```bash
+./demo.sh status       # 📸 note the numbers
+./demo.sh pause        # pipeline down …
+./demo.sh spike        # … while 5,000 new rows arrive (they wait in the source)
+./demo.sh status       # source +5,000, bronze/silver unchanged
+./demo.sh powercut     # docker compose kill — every container dies instantly
+./demo.sh restart      # power back on
+./demo.sh status       # ~1 min later: old numbers intact, bronze/silver +5,000, watermark +5,000
+```
+
+Why it works: the data lives in **Docker volumes on disk** (see below), and the pipeline commits each batch **together with its watermark** in one transaction. A crash mid-batch rolls back the unfinished batch, and the next run resumes exactly where it stopped: no loss, no duplicates.
+
+### 5) 💾 Show where the data is stored
+
+* **Docker Desktop → Volumes:**
+  * `llm-router-optimizer_minio-data`: the downloaded WildChat Parquet files (`wildchat-raw/wildchat/part-0000X.parquet`; MinIO stores each object as a folder with `xl.meta`)
+  * `llm-router-optimizer_source-pg-data`: the source database (1.05M router logs)
+  * `llm-router-optimizer_warehouse-pg-data`: Bronze, Silver, Gold
+* **Terminal:**
+  ```bash
+  docker volume ls | grep llm-router
+  docker compose exec minio ls -lh /data/wildchat-raw/wildchat/
+  ```
+* **VS Code PostgreSQL extension** (Connection String tab, password in its own field):
+  * `postgresql://router@localhost:5433/router_source` (password `router`)
+  * `postgresql://dwh@localhost:5434/warehouse` (password `dwh`) → `warehouse → Schemas → bronze / silver / gold` → right-click a table → *Select Top 1000*
+  * Link files to rows: `SELECT _source_file, count(*) FROM bronze.wildchat_raw GROUP BY 1 ORDER BY 1;`
+
+On a Mac, Docker Desktop keeps all volumes inside one disk image (`~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw`), so you browse them through Docker, not Finder.
+
+### 6) 🔍 Peek inside the warehouse
 
 ```bash
 docker compose exec warehouse-db psql -U dwh -d warehouse -c \
   "SELECT run_started_at, status, telemetry_rows_ingested, duplicate_pct, latency_drift_pct
    FROM gold.observability_metrics ORDER BY run_started_at DESC LIMIT 5;"
 ```
+
+### ✅ Verified run (MacBook Air, real WildChat data)
+
+After all demos, every row was accounted for:
+* Bronze WildChat **1,004,000** = 1,000,000 downloaded + 4,000 drift rows
+* Bronze telemetry **1,055,000** = 1,050,000 generated + 5,000 spike rows
+* Silver conversations **985,947** = 981,947 unique hashes + 4,000 new ones from the drift files
+* Silver requests **1,039,250** = 1,034,250 after dedup (15,750 duplicates removed) + 5,000 spike rows
+* Orphan backlog **0**
 
 ---
 
@@ -243,7 +292,7 @@ The model in `pipeline/synth.py` is a toy, but a coherent one:
 | `input_tokens` | lognormal + grows with `turn` (more context per extra turn) |
 | `latency_ms` | provider overhead + ms/output-token + prefill cost + noise |
 | `cost_usd` | tokens × **illustrative** USD per 1M tokens (`pipeline/config.py`, not official list prices) |
-| `created_at` | shortly before the conversation's last-turn timestamp |
+| `created_at` | shortly before the conversation's last-turn timestamp, then put on a **continuous timeline from the first WildChat date (Apr 2023) up to today** (`--timeline stretch`, default): order is preserved and there are no gaps. `--timeline shift` moves everything so the newest request is today; `--timeline original` keeps the real 2023–2024 dates. WildChat's own timestamps are never changed (the dataset itself ends in July 2025). |
 
 🧪 **Deliberate data-quality problems** (so Silver has real work): 1.5 % duplicate deliveries, 0.5 % NULL latency, 0.3 % NULL cost, 1 % messy provider names (`' gpt '`, `GEMINI`, `anthropic-claude`, …). All of these are configurable via CLI flags.
 
@@ -388,7 +437,11 @@ The real Hugging Face download depends on your bandwidth; only the 5 metadata co
 * **Setup says parts already exist**: it is idempotent. Use `-e SETUP_ARGS=--force` to re-upload.
 * **Start completely fresh**: `docker compose down -v` (deletes all volumes), then repeat the quick start.
 * **Hugging Face rate limit / 429**: set `HF_TOKEN` in `.env`.
-* **Port already in use**: change the left side of the port mappings in `docker-compose.yml`.
+* **Port already in use**: another project's containers probably hold 5433 / 5434 / 8501. Find them with `docker ps --format "table {{.Names}}\t{{.Ports}}"` and stop them with `docker stop <name>`, or change the left side of the port mappings in `docker-compose.yml`.
+* **`warehouse unreachable … could not translate host name` right after start-up**: the orchestrator started before the warehouse was ready. It skips that run and succeeds on the next one; nothing to do.
+* **Dashboard says "Gold tables are empty"** after `./demo.sh reset`: the first full run takes 1–2 minutes; the page refreshes itself.
+* **Dates in the dashboard**: WildChat itself only covers 2023 to July 2025. The synthetic telemetry is placed on a continuous timeline up to today (`--timeline stretch`); see [Source 2](#source-2--synthetic-router-telemetry-in-postgresql-scriptsgenerate_telemetrypy). Times in the observability log are UTC.
+* **VS Code shows "Import pandas could not be resolved"**: harmless. The code runs inside Docker, where the libraries are installed.
 
 ---
 
